@@ -32,6 +32,23 @@ class ConflictError(ServiceError):
     status_code = 409
 
 
+class NotFoundError(ServiceError):
+    status_code = 404
+
+
+# 口径：original=原口径（含试机布），production=生产口径（扣除试机布）
+BASIS_ORIGINAL = "original"
+BASIS_PRODUCTION = "production"
+BASES = (BASIS_ORIGINAL, BASIS_PRODUCTION)
+
+
+def parse_basis(value: str | None) -> str:
+    basis = (value or BASIS_ORIGINAL).strip().lower()
+    if basis not in BASES:
+        raise ServiceError("口径只能是 original（原口径）或 production（生产口径）")
+    return basis
+
+
 # ---------------------------------------------------------------- 日期工具
 def parse_day(value: str) -> dt.date:
     try:
@@ -282,6 +299,119 @@ def get_report(conn: sqlite3.Connection, report_id: int) -> sqlite3.Row:
     return row
 
 
+# ---------------------------------------------------------------- 未封存明细与试机标记
+def list_details(
+    conn: sqlite3.Connection, start: str | None = None, end: str | None = None,
+) -> dict:
+    """按 UTC 日列出未封存明细（含试机标记），供网页逐条标记。"""
+    params: list = []
+    where = ""
+    if start is not None or end is not None:
+        if start is None or end is None:
+            raise ServiceError("按区间列出明细需要同时给出起始日和结束日")
+        days = daterange(start, end)
+        marks = ",".join("?" for _ in days)
+        where = f" WHERE day IN ({marks})"
+        params = list(days)
+
+    rows = conn.execute(
+        "SELECT id, day, machine, fabric, meters, defects, is_trial"
+        f" FROM inspection_detail{where} ORDER BY day, id",
+        params,
+    ).fetchall()
+
+    days_out: list[dict] = []
+    by_day: dict[str, dict] = {}
+    for r in rows:
+        bucket = by_day.get(r["day"])
+        if bucket is None:
+            bucket = {
+                "day": r["day"],
+                "rows": [],
+                "trial_rows": 0,
+                "trial_meters": 0.0,
+                "trial_defects": 0,
+            }
+            by_day[r["day"]] = bucket
+            days_out.append(bucket)
+        is_trial = bool(r["is_trial"])
+        bucket["rows"].append({
+            "id": r["id"],
+            "machine": r["machine"],
+            "fabric": r["fabric"],
+            "meters": r["meters"],
+            "defects": int(r["defects"]),
+            "is_trial": is_trial,
+        })
+        if is_trial:
+            bucket["trial_rows"] += 1
+            bucket["trial_meters"] += r["meters"]
+            bucket["trial_defects"] += int(r["defects"])
+
+    return {"days": days_out, "row_count": len(rows)}
+
+
+def set_trial_mark(
+    row_id: int, is_trial: bool, day: str | None = None,
+) -> dict:
+    """逐条标记/取消试机布。
+
+    与封存共用 ``BEGIN IMMEDIATE`` 写事务，因此二者严格串行：
+    标记先提交则封存汇总包含该标记；封存先提交则这里拿不到明细行，
+    按“已封存”退回，不会产生封存后仍被改动的汇总。
+    """
+    if day is not None:
+        parse_day(day)
+
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id, day, machine, fabric, meters, defects, is_trial"
+            " FROM inspection_detail WHERE id=?",
+            (row_id,),
+        ).fetchone()
+        if row is None:
+            sealed = None
+            if day is not None:
+                sealed = conn.execute(
+                    "SELECT dimension FROM sealed_day WHERE day=?", (day,)
+                ).fetchone()
+            conn.rollback()
+            if sealed is not None:
+                raise ConflictError(
+                    f"{day} 已封存，明细已清理，试机标记修改被退回",
+                    {"day": day, "row_id": row_id,
+                     "sealed_dimension": sealed["dimension"]},
+                )
+            raise NotFoundError(f"明细行 {row_id} 不存在（可能已封存）")
+        if day is not None and row["day"] != day:
+            conn.rollback()
+            raise ServiceError(
+                f"明细行 {row_id} 属于 {row['day']}，与请求日期 {day} 不一致"
+            )
+
+        conn.execute(
+            "UPDATE inspection_detail SET is_trial=? WHERE id=?",
+            (1 if is_trial else 0, row_id),
+        )
+        conn.commit()
+        return {
+            "id": row_id,
+            "day": row["day"],
+            "machine": row["machine"],
+            "fabric": row["fabric"],
+            "meters": row["meters"],
+            "defects": int(row["defects"]),
+            "is_trial": bool(is_trial),
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- 封存
 def reports_covering(conn: sqlite3.Connection, day: str) -> list[sqlite3.Row]:
     return conn.execute(
@@ -369,20 +499,32 @@ def seal_day(day: str, dimension: str) -> dict:
         detail_count = conn.execute(
             "SELECT COUNT(*) AS c FROM inspection_detail WHERE day=?", (day,)
         ).fetchone()["c"]
+        # 同一份日汇总同时算出两种口径：原始口径含全部明细，
+        # 生产口径按当前已保存的试机标记扣除试机布米数与疵点数。
         summary_rows = conn.execute(
-            f"SELECT {group_col} AS key_name, SUM(meters) AS meters,"
-            " SUM(defects) AS defects FROM inspection_detail WHERE day=?"
+            f"SELECT {group_col} AS key_name,"
+            " SUM(meters) AS meters,"
+            " SUM(defects) AS defects,"
+            " SUM(CASE WHEN is_trial=0 THEN meters ELSE 0 END) AS prod_meters,"
+            " SUM(CASE WHEN is_trial=0 THEN defects ELSE 0 END) AS prod_defects"
+            " FROM inspection_detail WHERE day=?"
             " GROUP BY key_name ORDER BY key_name",
             (day,),
         ).fetchall()
         conn.executemany(
-            "INSERT INTO daily_summary(day, dimension, key_name, meters, defects)"
-            " VALUES (?,?,?,?,?)",
-            [(day, dimension, r["key_name"], r["meters"], int(r["defects"]))
+            "INSERT INTO daily_summary(day, dimension, key_name, meters, defects,"
+            " prod_meters, prod_defects) VALUES (?,?,?,?,?,?,?)",
+            [(day, dimension, r["key_name"], r["meters"], int(r["defects"]),
+              r["prod_meters"], int(r["prod_defects"]))
              for r in summary_rows],
         )
+        trial_rows = conn.execute(
+            "SELECT COUNT(*) FROM inspection_detail WHERE day=? AND is_trial=1",
+            (day,),
+        ).fetchone()[0]
         conn.execute("DELETE FROM inspection_detail WHERE day=?", (day,))
         conn.execute("DELETE FROM import_batch WHERE day=?", (day,))
+        conn.execute("DELETE FROM legacy_seal_day WHERE day=?", (day,))
         conn.execute(
             "INSERT INTO sealed_day(day, dimension, sealed_at) VALUES (?,?,?)",
             (day, dimension, now_iso()),
@@ -397,10 +539,14 @@ def seal_day(day: str, dimension: str) -> dict:
                     "meters": r["meters"],
                     "defects": int(r["defects"]),
                     "density": density(int(r["defects"]), r["meters"]),
+                    "prod_meters": r["prod_meters"],
+                    "prod_defects": int(r["prod_defects"]),
+                    "prod_density": density(int(r["prod_defects"]), r["prod_meters"]),
                 }
                 for r in summary_rows
             ],
             "detail_rows_deleted": detail_count,
+            "trial_rows": trial_rows,
         }
     except Exception:
         conn.rollback()
@@ -418,21 +564,36 @@ def _empty_day(day: str) -> dict:
 def query_series(
     conn: sqlite3.Connection, start: str, end: str,
     machine: str | None, fabric: str | None, *, ad_hoc: bool,
+    basis: str = BASIS_ORIGINAL,
 ) -> dict:
-    """按 UTC 日汇总查询区间。
+    """按 UTC 日汇总查询区间，可选原口径或生产口径。
 
     未封存日走明细表（可按机台/布种精确过滤），封存日走汇总表
     （只能按封存维度过滤）；两类存储按日互斥，因此不漏算也不重复计算。
+
+    生产口径：明细日剔除 ``is_trial=1`` 的行；封存日取同一份日汇总里的
+    ``prod_*`` 列。升级前已封存、当时没有试机标记的“旧封存日”不含生产
+    口径，查询时单独列出，且整个区间的生产口径合计不予给出。
     """
+    basis = parse_basis(basis)
     days = daterange(start, end)
     machine = (machine or "").strip() or None
     fabric = (fabric or "").strip() or None
 
     sealed = {r["day"]: r["dimension"] for r in _sealed_rows(conn, days)}
     detail_days = [d for d in days if d not in sealed]
+    legacy_days = {
+        r["day"]
+        for r in conn.execute(
+            "SELECT day FROM legacy_seal_day WHERE day IN ("
+            + ",".join("?" for _ in days) + ")",
+            days,
+        )
+    }
 
     per_day = {d: _empty_day(d) for d in days}
     unsourceable: list[dict] = []
+    no_production: list[dict] = []
 
     # 1) 未封存日：明细
     if detail_days:
@@ -448,6 +609,8 @@ def query_series(
         if fabric:
             sql += " AND fabric=?"
             params.append(fabric)
+        if basis == BASIS_PRODUCTION:
+            sql += " AND is_trial=0"
         sql += " GROUP BY day"
         for r in conn.execute(sql, params):
             per_day[r["day"]] = {
@@ -472,9 +635,25 @@ def query_series(
                 "reason": "该日仅按布种汇总，无法按机台筛选",
             })
             continue
-        sql = ("SELECT SUM(meters) AS meters, SUM(defects) AS defects"
+        if basis == BASIS_PRODUCTION and day in legacy_days:
+            # 旧封存日：汇总时还没有试机标记，拆不出生产口径
+            no_production.append({
+                "day": day,
+                "sealed_dimension": dim,
+                "reason": "该日封存于生产口径上线之前，日汇总没有试机标记，无法给出生产口径",
+            })
+            per_day[day] = {
+                "day": day, "meters": None, "defects": None, "density": None,
+                "source": f"summary:{dim}", "production_unavailable": True,
+            }
+            continue
+        if basis == BASIS_PRODUCTION:
+            meters_col, defects_col = "prod_meters", "prod_defects"
+        else:
+            meters_col, defects_col = "meters", "defects"
+        sql = (f"SELECT SUM({meters_col}) AS meters, SUM({defects_col}) AS defects"
                " FROM daily_summary WHERE day=? AND dimension=?")
-        params: list = [day, dim]
+        params = [day, dim]
         if dim == "machine" and machine:
             sql += " AND key_name=?"
             params.append(machine)
@@ -489,18 +668,25 @@ def query_series(
             "density": density(defects, meters), "source": f"summary:{dim}",
         }
 
-    total_meters = sum(d["meters"] for d in per_day.values())
-    total_defects = sum(d["defects"] for d in per_day.values())
+    counted = [d for d in per_day.values() if d["meters"] is not None]
+    total_meters = sum(d["meters"] for d in counted)
+    total_defects = sum(d["defects"] for d in counted)
+    totals_withheld = basis == BASIS_PRODUCTION and bool(no_production)
     result = {
         "start_day": start,
         "end_day": end,
         "machine": machine,
         "fabric": fabric,
+        "basis": basis,
         "per_day": [per_day[d] for d in days],
-        "total_meters": total_meters,
-        "total_defects": total_defects,
-        "density": density(total_defects, total_meters),
+        # 生产口径一旦涉及旧封存日，区间合计不可得：给 null 而不是残缺合计
+        "total_meters": None if totals_withheld else total_meters,
+        "total_defects": None if totals_withheld else total_defects,
+        "density": None if totals_withheld else density(total_defects, total_meters),
+        "totals_withheld": totals_withheld,
     }
+    if basis == BASIS_PRODUCTION:
+        result["no_production_sealed_days"] = no_production
     if ad_hoc:
         result["unsourceable_sealed_days"] = unsourceable
     elif unsourceable:  # 已登记报表理论上不会出现（登记时已拦截）

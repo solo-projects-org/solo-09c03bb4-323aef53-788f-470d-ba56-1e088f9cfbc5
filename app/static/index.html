@@ -28,7 +28,15 @@
   </section>
 
   <section class="card">
-    <h2>2. 登记密度报表</h2>
+    <h2>2. 未封存明细：逐条标记试机布</h2>
+    <p class="hint">按 UTC 日列出全部未封存明细。试机布只影响<b>生产口径</b>（从米数与疵点数中扣除），原口径始终包含。
+      内容完全相同的两条记录也各有独立行号，可分别标记。封存后明细清理，标记不能再改。</p>
+    <div id="detail-result" class="result"></div>
+    <div id="detail-days"></div>
+  </section>
+
+  <section class="card">
+    <h2>3. 登记密度报表</h2>
     <form id="report-form">
       <label>报表名称 <input type="text" name="name" placeholder="例如：一号机周密度" required /></label>
       <label>起始日 <input type="date" name="start_day" required /></label>
@@ -40,6 +48,12 @@
     <p class="hint">若筛选维度超出某封存日保留的维度，会拒绝登记并指出具体日期。</p>
     <div id="report-result" class="result"></div>
     <h3>已登记报表</h3>
+    <label class="inline">查报表口径
+      <select id="report-basis">
+        <option value="original" selected>原口径（含试机布）</option>
+        <option value="production">生产口径（扣除试机布）</option>
+      </select>
+    </label>
     <table id="report-table">
       <thead><tr><th>ID</th><th>名称</th><th>起</th><th>止</th><th>机台</th><th>布种</th><th>操作</th></tr></thead>
       <tbody></tbody>
@@ -47,7 +61,7 @@
   </section>
 
   <section class="card">
-    <h2>3. 封存一天（只留一份日汇总）</h2>
+    <h2>4. 封存一天（只留一份日汇总，两种口径同时供数）</h2>
     <form id="seal-form">
       <label>UTC 日 <input type="date" name="day" required /></label>
       <label>分组维度
@@ -58,22 +72,28 @@
       </label>
       <button type="submit">提交封存</button>
     </form>
-    <p class="hint">所选分组必须能为当天所有已登记报表供数，否则整日明细保留；失败时两种分组的取数障碍都会列出。</p>
+    <p class="hint">封存按<b>此前已保存的试机标记</b>同时算出原口径与生产口径；所选分组必须能为当天所有已登记报表供数，否则整日明细保留。</p>
     <div id="seal-result" class="result"></div>
     <h3>封存记录</h3>
     <table id="seal-table">
-      <thead><tr><th>UTC 日</th><th>保留维度</th><th>封存时间(UTC)</th><th>汇总分组</th></tr></thead>
+      <thead><tr><th>UTC 日</th><th>保留维度</th><th>封存时间(UTC)</th><th>原口径汇总</th><th>生产口径汇总</th></tr></thead>
       <tbody></tbody>
     </table>
   </section>
 
   <section class="card">
-    <h2>4. 临时查询（试算密度）</h2>
+    <h2>5. 临时查询（试算密度）</h2>
     <form id="query-form">
       <label>起始日 <input type="date" name="start_day" required /></label>
       <label>结束日 <input type="date" name="end_day" required /></label>
       <label>机台（可选）<input type="text" name="machine" /></label>
       <label>布种（可选）<input type="text" name="fabric" /></label>
+      <label>口径
+        <select name="basis">
+          <option value="original" selected>原口径（含试机布）</option>
+          <option value="production">生产口径（扣除试机布）</option>
+        </select>
+      </label>
       <button type="submit">查询</button>
     </form>
     <div id="query-result" class="result"></div>

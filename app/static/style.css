@@ -53,5 +53,10 @@ th { background: #f0f4f8; }
 .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
 .tag-machine { background: #e3f0fd; color: #1b5fa7; }
 .tag-fabric { background: #fdf0e3; color: #a75d1b; }
+.tag-trial { background: #fff1c2; color: #8a6400; }
+.tag-normal { background: #e8f2ea; color: #2f6b41; }
+label.inline { flex-direction: row; align-items: center; gap: 6px; margin: 6px 0; }
+.day-block { margin-top: 14px; }
+.day-block h3 { margin-bottom: 4px; }
 .kv { font-weight: 600; }
 .warn-row { background: #fff8e1; }

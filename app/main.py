@@ -56,11 +56,20 @@ class AdHocQueryIn(BaseModel):
     end_day: str
     machine: str | None = None
     fabric: str | None = None
+    basis: str = Field(default="original", description="original=原口径，production=生产口径")
 
 
 class SealIn(BaseModel):
     day: str
     dimension: str = Field(description="machine=按机台，fabric=按布种")
+
+
+class TrialMarkIn(BaseModel):
+    is_trial: bool
+    day: str | None = Field(
+        default=None,
+        description="可选：明细所属 UTC 日，用于封存后给出明确的已封存提示",
+    )
 
 
 # ---------------------------------------------------------------- 导入
@@ -93,15 +102,32 @@ def get_reports(conn: sqlite3.Connection = Depends(db)):
 
 
 @app.get("/api/reports/{report_id}", summary="查询某张已登记报表（密度=总疵点/总米数）")
-def query_report(report_id: int, conn: sqlite3.Connection = Depends(db)):
+def query_report(
+    report_id: int, basis: str = "original",
+    conn: sqlite3.Connection = Depends(db),
+):
     row = services.get_report(conn, report_id)
     result = services.query_series(
         conn, row["start_day"], row["end_day"],
-        row["machine"], row["fabric"], ad_hoc=False,
+        row["machine"], row["fabric"], ad_hoc=False, basis=basis,
     )
     result["report_id"] = report_id
     result["report_name"] = row["name"]
     return result
+
+
+# ---------------------------------------------------------------- 未封存明细与试机标记
+@app.get("/api/details", summary="按日列出未封存明细（含试机标记）")
+def list_details(
+    start_day: str | None = None, end_day: str | None = None,
+    conn: sqlite3.Connection = Depends(db),
+):
+    return services.list_details(conn, start_day, end_day)
+
+
+@app.post("/api/details/{row_id}/trial", summary="把某条明细标为试机布或取消标记")
+def mark_trial(row_id: int, body: TrialMarkIn):
+    return services.set_trial_mark(row_id, body.is_trial, body.day)
 
 
 # ---------------------------------------------------------------- 封存
@@ -110,19 +136,27 @@ def seal_day(body: SealIn):
     return services.seal_day(body.day, body.dimension)
 
 
-@app.get("/api/seals", summary="封存记录与日汇总")
+@app.get("/api/seals", summary="封存记录与日汇总（含原口径/生产口径）")
 def list_seals(conn: sqlite3.Connection = Depends(db)):
     seals = [
-        dict(r)
+        {
+            "day": r["day"],
+            "dimension": r["dimension"],
+            "sealed_at": r["sealed_at"],
+            "legacy_no_production": r["legacy_day"] is not None,
+        }
         for r in conn.execute(
-            "SELECT day, dimension, sealed_at FROM sealed_day ORDER BY day"
+            "SELECT s.day, s.dimension, s.sealed_at, l.day AS legacy_day"
+            " FROM sealed_day s LEFT JOIN legacy_seal_day l ON l.day = s.day"
+            " ORDER BY s.day"
         ).fetchall()
     ]
     for s in seals:
         s["groups"] = [
             dict(r)
             for r in conn.execute(
-                "SELECT key_name, meters, defects FROM daily_summary"
+                "SELECT key_name, meters, defects, prod_meters, prod_defects"
+                " FROM daily_summary"
                 " WHERE day=? AND dimension=? ORDER BY key_name",
                 (s["day"], s["dimension"]),
             ).fetchall()
@@ -135,7 +169,7 @@ def list_seals(conn: sqlite3.Connection = Depends(db)):
 def ad_hoc_query(body: AdHocQueryIn, conn: sqlite3.Connection = Depends(db)):
     return services.query_series(
         conn, body.start_day, body.end_day,
-        body.machine, body.fabric, ad_hoc=True,
+        body.machine, body.fabric, ad_hoc=True, basis=body.basis,
     )
 
 
